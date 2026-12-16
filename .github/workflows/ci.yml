@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: demo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: demo/pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Clean-room check (forbidden names)
+        run: python scripts/check_clean_room.py
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type check analysis module (mypy)
+        run: mypy
+
+      - name: Unit tests
+        run: pytest -m unit --cov=thermolab --cov-report=term
+
+      - name: Integration tests (API + pipeline + simulator + storage)
+        run: pytest -m integration --cov=thermolab --cov-append --cov-report=term-missing

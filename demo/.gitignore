@@ -1,0 +1,10 @@
+.venv/
+.scratch/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+*.egg-info/

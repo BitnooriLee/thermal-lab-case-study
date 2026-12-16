@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>thermolab: simulated conductivity measurement</title>
+<style>
+  :root { --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --accent:#2563eb; --bad:#b42318; --ok:#067647; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; color:var(--fg); background:#f8fafc; }
+  header { position:sticky; top:0; z-index:5; background:#fff; border-bottom:1px solid var(--line);
+           display:flex; gap:12px; align-items:center; padding:10px 16px; flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 12px 0 0; }
+  select, input, button { font:inherit; padding:5px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { cursor:pointer; }
+  #start { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #stop { background:var(--bad); color:#fff; border-color:var(--bad); font-weight:600; }
+  #stop:disabled { opacity:.45; cursor:default; }
+  #conn { margin-left:auto; color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-columns: 2fr 1fr; gap:14px; padding:14px 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 8px; }
+  canvas { width:100%; height:260px; display:block; }
+  #bar { height:8px; background:var(--line); border-radius:4px; overflow:hidden; margin:6px 0 4px; }
+  #bar > div { height:100%; width:0; background:var(--accent); transition:width .3s; }
+  #timeline { max-height:420px; overflow:auto; font-size:12px; font-family:ui-monospace, Menlo, monospace; }
+  #timeline div { padding:2px 0; border-bottom:1px dashed var(--line); }
+  .warn { color:#b54708; } .err { color:var(--bad); } .okc { color:var(--ok); }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td { padding:3px 4px; border-bottom:1px solid var(--line); }
+  td:first-child { color:var(--muted); }
+  #action { margin-top:8px; padding:8px; border-radius:6px; background:#fef3f2; color:var(--bad); display:none; }
+  .legend { font-size:12px; color:var(--muted); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>thermolab · simulated plane-source measurement</h1>
+  <label>Sample <select id="preset"></select></label>
+  <label>Iterations <input id="iters" type="number" min="1" max="20" value="5" style="width:4em"></label>
+  <label>Noise (mK) <input id="noise" type="number" min="0" step="0.5" value="2" style="width:4.5em"></label>
+  <button id="start">Start run</button>
+  <button id="stop" disabled>Stop</button>
+  <span id="conn">idle</span>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>Status</h2>
+      <div><b id="phase">no run</b> · <span id="message">Choose a sample and start a run.</span></div>
+      <div id="bar"><div></div></div>
+      <div class="legend" id="runinfo"></div>
+      <div id="action"></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Live temperature rise</h2>
+      <canvas id="live"></canvas>
+      <div class="legend">Rise ΔT (K) against time since heating started (s). Current transient in blue, earlier ones in grey.</div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Residuals and chosen window</h2>
+      <canvas id="resid"></canvas>
+      <div class="legend" id="residinfo">Residuals of the straight-line fit ΔT = c₀ + c₁·D(τ). The shaded band is the analysis window.</div>
+    </div>
+  </section>
+  <aside>
+    <div class="card">
+      <h2>Result</h2>
+      <table id="result"><tr><td>–</td><td></td></tr></table>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Offline re-analysis</h2>
+      <input type="file" id="upload" accept=".json">
+      <div class="legend" id="reinfo">Upload a run file (GET /api/runs/&lt;id&gt;/file).</div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Event timeline</h2>
+      <div id="timeline"></div>
+    </div>
+  </aside>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TERMINAL = new Set(["run_completed", "run_failed", "run_cancelled"]);
+const state = { runId: null, events: new Map(), lastSeq: 0, done: false, ws: null, attempt: 0,
+                curves: [], current: null, resid: null };
+
+// ---------- drawing ----------
+function setupCanvas(c) {
+  const r = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = w * r; c.height = h * r;
+  const g = c.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+function axes(g, w, h, xr, yr, xl, yl) {
+  const L = 52, R = 10, T = 10, B = 30;
+  const sx = (x) => L + (x - xr[0]) / (xr[1] - xr[0] || 1) * (w - L - R);
+  const sy = (y) => h - B - (y - yr[0]) / (yr[1] - yr[0] || 1) * (h - T - B);
+  g.strokeStyle = "#d0d5dd"; g.fillStyle = "#667085"; g.font = "11px system-ui"; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(L, T); g.lineTo(L, h - B); g.lineTo(w - R, h - B); g.stroke();
+  for (let i = 0; i <= 4; i++) {
+    const xv = xr[0] + (xr[1] - xr[0]) * i / 4, yv = yr[0] + (yr[1] - yr[0]) * i / 4;
+    g.fillText(fmt(xv), sx(xv) - 12, h - B + 14); g.fillText(fmt(yv), 4, sy(yv) + 4);
+  }
+  g.fillText(xl, w - R - 60, h - 4); g.fillText(yl, L + 4, T + 10);
+  return { sx, sy, L, R, T, B };
+}
+function fmt(v) { const a = Math.abs(v); return a === 0 ? "0" : a >= 100 ? v.toFixed(0) : a >= 1 ? v.toFixed(2) : v.toPrecision(2); }
+function range(arrs, pad) {
+  let lo = Infinity, hi = -Infinity;
+  for (const a of arrs) for (const v of a) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (!isFinite(lo)) return [0, 1];
+  const p = (hi - lo) * (pad || 0.05) || 1e-3; return [lo - p, hi + p];
+}
+function drawLive() {
+  const { g, w, h } = setupCanvas($("live"));
+  const all = state.curves.concat(state.current ? [state.current] : []);
+  if (!all.length) return;
+  const show = all.slice(-6);
+  const xr = range(show.map(c => c.t)), yr = range(show.map(c => c.rise));
+  const ax = axes(g, w, h, [0, xr[1]], yr, "t (s)", "ΔT (K)");
+  show.forEach((c, i) => {
+    const cur = i === show.length - 1;
+    g.strokeStyle = cur ? "#2563eb" : "#c0c6d0"; g.lineWidth = cur ? 1.6 : 1; g.beginPath();
+    c.t.forEach((t, j) => { const X = ax.sx(t), Y = ax.sy(c.rise[j]); j ? g.lineTo(X, Y) : g.moveTo(X, Y); });
+    g.stroke();
+  });
+}
+function drawResid() {
+  const { g, w, h } = setupCanvas($("resid"));
+  const r = state.resid; if (!r) return;
+  const yr = range([r.residuals.slice(3)], 0.1);
+  const xr = [0, r.times[r.times.length - 1]];
+  const ax = axes(g, w, h, xr, yr, "t (s)", "residual (K)");
+  g.fillStyle = "rgba(37,99,235,.12)";
+  g.fillRect(ax.sx(r.times[r.start]), ax.T, ax.sx(r.times[r.end - 1]) - ax.sx(r.times[r.start]), h - ax.T - ax.B);
+  g.strokeStyle = "#98a2b3"; g.beginPath(); g.moveTo(ax.sx(xr[0]), ax.sy(0)); g.lineTo(ax.sx(xr[1]), ax.sy(0)); g.stroke();
+  g.fillStyle = "#1d2433";
+  r.times.forEach((t, i) => { const y = r.residuals[i]; if (y < yr[0] || y > yr[1]) return;
+    g.fillRect(ax.sx(t) - 1.2, ax.sy(y) - 1.2, 2.4, 2.4); });
+}
+
+// ---------- event handling ----------
+function apply(ev) {
+  if (state.events.has(ev.seq)) return;          // de-duplicate by server sequence number
+  state.events.set(ev.seq, ev);
+  state.lastSeq = Math.max(state.lastSeq, ev.seq);
+  const d = ev.data || {};
+  if (ev.type !== "samples") {
+    $("phase").textContent = ev.phase; $("message").textContent = ev.message;
+    $("bar").firstElementChild.style.width = (100 * ev.progress).toFixed(1) + "%";
+  }
+  switch (ev.type) {
+    case "transient_started":
+      if (state.current) state.curves.push(state.current);
+      state.current = { label: d.label, t: [], rise: [] }; break;
+    case "samples":
+      if (state.current) { state.current.t.push(...d.t); state.current.rise.push(...d.rise); }
+      drawLive(); return;
+    case "transient_analyzed":
+      state.resid = d;
+      $("residinfo").textContent = `Iteration ${d.iteration + 1}: window ${fmt(d.t_start)}–${fmt(d.t_end)} s, ` +
+        `verdict ${d.verdict}, λ = ${fmt(d.conductivity)} W/(m·K)`;
+      drawResid(); break;
+    case "run_completed": showResult(d.result); break;
+    case "run_failed": showError(d.error); break;
+  }
+  if (TERMINAL.has(ev.type)) { state.done = true; $("stop").disabled = true; }
+  if (ev.type !== "equilibration" || ev.seq % 5 === 0) addTimeline(ev);
+}
+function addTimeline(ev) {
+  const div = document.createElement("div");
+  div.className = ev.type === "warning" || ev.type === "transient_unusable" ? "warn"
+                : ev.type === "run_failed" ? "err" : ev.type === "run_completed" ? "okc" : "";
+  div.textContent = `#${ev.seq} ${ev.type}: ${ev.message}`;
+  $("timeline").prepend(div);
+  while ($("timeline").childNodes.length > 300) $("timeline").lastChild.remove();
+}
+function showResult(r) {
+  const rows = [
+    ["λ (mean)", `${fmt(r.conductivity)} W/(m·K)`],
+    ["true λ (simulator)", r.driver && r.driver.true_conductivity != null ? fmt(r.driver.true_conductivity) : "–"],
+    ["error", r.relative_error != null ? (100 * r.relative_error).toFixed(2) + " %" : "–"],
+    ["CV", r.repeatability.cv_percent.toFixed(3) + " %" + (r.repeatability.stable ? " (stable)" : "")],
+    ["iterations", r.repeatability.n],
+    ["diffusivity", r.diffusivity.toExponential(3) + " m²/s"],
+    ["power / time", `${fmt(r.settings.power_w)} W / ${fmt(r.settings.heating_time_s)} s`],
+    ["window", `${fmt(r.window.t_start)}–${fmt(r.window.t_end)} s (${r.window.source})`],
+    ["scouts", r.search.iterations],
+    ["flags", (r.flags || []).join(", ") || "–"],
+    ["warnings", (r.warnings || []).length],
+  ];
+  $("result").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+  if (state.resid) {
+    state.resid = Object.assign({}, state.resid, { start: r.window.start, end: r.window.end });
+    $("residinfo").textContent = `Consensus window ${fmt(r.window.t_start)}–${fmt(r.window.t_end)} s, shown on the last iteration.`;
+    drawResid();
+  }
+}
+function showError(e) {
+  const a = $("action"); a.style.display = "block";
+  a.textContent = `${e.category} error ${e.code}: ${e.message} → Recommended action: ${e.action}`;
+}
+
+// ---------- connection: REST catch-up + WebSocket, reconnect with backoff + jitter ----------
+async function catchUp() {
+  const r = await fetch(`/api/runs/${state.runId}/events?after=${state.lastSeq}`);
+  if (r.ok) for (const ev of await r.json()) apply(ev);
+}
+function connect() {
+  if (!state.runId || state.done) return;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws/runs/${state.runId}?after=${state.lastSeq}`);
+  state.ws = ws;
+  ws.onopen = () => { state.attempt = 0; $("conn").textContent = "live"; };
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.kind === "event") { delete msg.kind; apply(msg); }
+    else if (msg.kind === "state") { state.done = true; }
+  };
+  ws.onclose = (e) => {
+    if (e.code === 4404) { $("conn").textContent = "unknown run"; return; }
+    if (state.done) { $("conn").textContent = "run finished"; return; }
+    const delay = Math.min(5000, 200 * 2 ** Math.min(state.attempt++, 10)) * (0.5 + Math.random() / 2);
+    $("conn").textContent = `reconnecting in ${(delay / 1000).toFixed(1)} s`;
+    setTimeout(() => catchUp().catch(() => {}).finally(connect), delay);
+  };
+}
+async function follow(runId) {
+  Object.assign(state, { runId, events: new Map(), lastSeq: 0, done: false, attempt: 0, curves: [], current: null, resid: null });
+  $("timeline").innerHTML = ""; $("action").style.display = "none";
+  $("result").innerHTML = "<tr><td>–</td><td></td></tr>";
+  $("runinfo").textContent = `run ${runId}`;
+  history.replaceState(null, "", `?run=${runId}`);
+  $("stop").disabled = false;
+  await catchUp();
+  if (!state.done) connect(); else $("stop").disabled = true;
+}
+
+// ---------- controls ----------
+$("start").onclick = async () => {
+  const body = { preset: $("preset").value, precision_iterations: +$("iters").value, noise_k: +$("noise").value / 1000 };
+  const r = await fetch("/api/runs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) { alert(j.detail ? JSON.stringify(j.detail) : "start failed"); return; }
+  follow(j.run_id);
+};
+$("stop").onclick = async () => { if (state.runId) await fetch(`/api/runs/${state.runId}/stop`, { method: "POST" }); };
+$("upload").onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const r = await fetch("/api/reanalysis", { method: "POST", headers: { "Content-Type": "application/json" }, body: await f.text() });
+  const j = await r.json();
+  if (!r.ok) { $("reinfo").textContent = "Rejected: " + JSON.stringify(j.detail); return; }
+  const s = j.stored, n = j.now;
+  $("reinfo").innerHTML = `Stored window ${s ? s.window.start + "–" + s.window.end : "–"}, λ ${s ? fmt(s.conductivity) : "–"}<br>` +
+    `Chosen now ${n.window.start}–${n.window.end}, λ ${fmt(n.conductivity)}, CV ${n.repeatability.cv_percent.toFixed(3)} %`;
+};
+window.onresize = () => { drawLive(); drawResid(); };
+
+(async function init() {
+  const presets = await (await fetch("/api/presets")).json();
+  $("preset").innerHTML = presets.map(p => `<option value="${p.key}">${p.name} (λ ≈ ${p.conductivity})</option>`).join("");
+  $("preset").value = "pmma";
+  const q = new URLSearchParams(location.search).get("run");
+  const health = await (await fetch("/api/health")).json();
+  if (q) follow(q); else if (health.active_run) follow(health.active_run);
+})();
+</script>
+</body>
+</html>
