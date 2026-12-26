@@ -88,10 +88,13 @@ Each run is one asyncio task; instrument steps run in order in a worker thread, 
 *Demo run on the simulated instrument, not the production UI.*
 
 ```bash
+cd demo
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
 python -m thermolab demo
 ```
 
-One command starts the service and measures three samples end to end on a laptop. Setup: [`demo/README.md`](demo/README.md).
+The last command starts the service and measures three samples end to end on a laptop. More options: [`demo/README.md`](demo/README.md).
 
 ## Read more
 
